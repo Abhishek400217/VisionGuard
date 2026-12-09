@@ -47,6 +47,21 @@ namespace CameraObjectDetection
 
         private InferenceSession _yoloSession;
 
+        // ==========================================
+        // UNIFORM CLASSIFIER
+        // ==========================================
+
+        private InferenceSession _uniformSession;
+
+        private const int UniformImageSize = 224;
+        private const float UniformConfidenceThreshold = 0.70f;
+
+        private readonly string[] _uniformClassNames =
+{
+            "WITHOUT_UNIFORM",
+            "WITH_UNIFORM"
+        };
+
         private const int YoloWidth = 640;
         private const int YoloHeight = 640;
         private const float ConfidenceThreshold = 0.45f;
@@ -87,7 +102,7 @@ namespace CameraObjectDetection
         // ==========================================
         // COCO class names
         // ==========================================
-
+        
 
 
         private readonly string[] _classNames =
@@ -324,6 +339,24 @@ namespace CameraObjectDetection
                     modelPath,
                     sessionOptions);
             }
+
+            string uniformModelPath = Path.Combine(
+            Application.StartupPath,
+            "uniform_classifier.onnx");
+
+            if (!File.Exists(uniformModelPath))
+            {
+                MessageBox.Show(
+                    "Uniform classifier model not found:\n" + uniformModelPath,
+                    "Uniform Model Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return;
+            }
+
+            _uniformSession = new InferenceSession(uniformModelPath);
+
+            Debug.WriteLine("SUCCESS: UNIFORM CLASSIFIER LOADED");
 
             // ==========================================
             // Initialize VLC
@@ -668,7 +701,8 @@ namespace CameraObjectDetection
                 e.Graphics.DrawRectangle(
                     pen, x1, y1, x2 - x1, y2 - y1);
 
-                string label = $"person {d.Confidence:P0}";
+                string label =
+                    $"{d.UniformLabel} {d.UniformConfidence:P0}";
 
                 SizeF labelSize =
                     e.Graphics.MeasureString(label, font);
@@ -746,6 +780,10 @@ namespace CameraObjectDetection
                     DetectObjects(output)
                         .Where(d => d.ClassId == 0)
                         .ToList();
+
+                // Classify each detected person.
+                ClassifyUniforms(rgbMat, detections);
+
                 RegisterHumanDetection(detections);
                 // Store the latest detections for the Paint overlay.
                 lock (_detectionBitmapLock)
@@ -782,6 +820,91 @@ namespace CameraObjectDetection
                     "Object detection error: " + ex.Message);
             }
         }
+
+
+        private void ClassifyUniforms(Mat frame, List<Detection> detections)
+        {
+            foreach (Detection detection in detections)
+            {
+                detection.UniformLabel = "WITHOUT_UNIFORM";
+                detection.UniformConfidence = 0f;
+
+                try
+                {
+                    int x1 = Math.Max(0, (int)(detection.X1 * FrameWidth / YoloWidth));
+                    int y1 = Math.Max(0, (int)(detection.Y1 * FrameHeight / YoloHeight));
+                    int x2 = Math.Min(frame.Width, (int)(detection.X2 * FrameWidth / YoloWidth));
+                    int y2 = Math.Min(frame.Height, (int)(detection.Y2 * FrameHeight / YoloHeight));
+
+                    int width = x2 - x1;
+                    int height = y2 - y1;
+
+                    if (width < 10 || height < 10)
+                        continue;
+
+                    using Mat personCrop = new Mat(frame, new Rect(x1, y1, width, height));
+                    using Mat resized = new Mat();
+                    Cv2.Resize(personCrop, resized, new OpenCvSharp.Size(224, 224));
+
+                    using Mat rgb = new Mat();
+                    Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+
+                    float[] inputData = new float[3 * 224 * 224];
+
+                    for (int y = 0; y < 224; y++)
+                    {
+                        for (int x = 0; x < 224; x++)
+                        {
+                            Vec3b pixel = rgb.At<Vec3b>(y, x);
+                            int index = y * 224 + x;
+
+                            inputData[index] =
+                                (pixel.Item0 / 255f - 0.485f) / 0.229f;
+
+                            inputData[224 * 224 + index] =
+                                (pixel.Item1 / 255f - 0.456f) / 0.224f;
+
+                            inputData[2 * 224 * 224 + index] =
+                                (pixel.Item2 / 255f - 0.406f) / 0.225f;
+                        }
+                    }
+
+                    var inputTensor = new DenseTensor<float>(
+                        inputData, new[] { 1, 3, 224, 224 });
+
+                    var inputName = _uniformSession.InputMetadata.Keys.First();
+
+                    using var results = _uniformSession.Run(
+                        new[]
+                        {
+                    NamedOnnxValue.CreateFromTensor(inputName, inputTensor)
+                        });
+
+                    float[] scores = results.First().AsEnumerable<float>().ToArray();
+
+                    if (scores.Length < 2)
+                        continue;
+
+                    float maxScore = Math.Max(scores[0], scores[1]);
+                    float exp0 = (float)Math.Exp(scores[0] - maxScore);
+                    float exp1 = (float)Math.Exp(scores[1] - maxScore);
+                    float total = exp0 + exp1;
+
+                    int predictedIndex = exp1 > exp0 ? 1 : 0;
+
+                    detection.UniformLabel = _uniformClassNames[predictedIndex];
+                    detection.UniformConfidence =
+                        (predictedIndex == 0 ? exp0 : exp1) / total;
+                }
+                catch (Exception ex)
+                {
+                    detection.UniformLabel = "WITHOUT_UNIFORM";
+                    detection.UniformConfidence = 0f;
+                    Debug.WriteLine("Uniform classification error: " + ex.Message);
+                }
+            }
+        }
+
 
         private void RegisterHumanDetection(
     List<Detection> detections)
@@ -1219,6 +1342,9 @@ namespace CameraObjectDetection
             public float Confidence { get; set; }
 
             public int ClassId { get; set; }
+
+            public string UniformLabel { get; set; } = "ANALYZING";
+            public float UniformConfidence { get; set; }
         }
 
 
@@ -1535,6 +1661,9 @@ namespace CameraObjectDetection
 
             _yoloSession?.Dispose();
             _yoloSession = null;
+
+            _uniformSession?.Dispose();
+            _uniformSession = null;
 
             _libVLC?.Dispose();
             _libVLC = null;
